@@ -17,7 +17,8 @@ class OverlayView(context: Context) : View(context) {
     private data class Shape(
         var x: Float, var y: Float, var size: Float = 45f, var roll: Float = 0f,
         val type: Int = 0, var color: Int = 0, var locked: Boolean = false,
-        var vx: Float = 0f, var vy: Float = 0f
+        var vx: Float = 0f, var vy: Float = 0f,
+        var yaw: Float = 0.6f, var pitch: Float = 0.5f
     ) {
         val halfW get() = size * (if (type == 2) 1.7f else 1f) / 2f
         val halfH get() = size * (if (type == 2) 0.8f else 1f) / 2f
@@ -39,6 +40,10 @@ class OverlayView(context: Context) : View(context) {
     private var camX = 0f
     private var camY = 0f
     private var roll = 0f
+    private var rotating = false
+    private var lineMode = false
+    private var drawing: FloatArray? = null
+    private val surfaces = mutableListOf<FloatArray>() // x1, y1, x2, y2
     var nextType = 0
     private var imageW = 240
     private var imageH = 320
@@ -141,6 +146,23 @@ class OverlayView(context: Context) : View(context) {
         return use3d
     }
 
+    fun toggleRotate(): Boolean {
+        rotating = !rotating
+        return rotating
+    }
+
+    fun toggleLine(): Boolean {
+        lineMode = !lineMode
+        drawing = null
+        release(true)
+        return lineMode
+    }
+
+    fun clearLines() {
+        surfaces.clear()
+        save()
+    }
+
     fun toggleAnchor(): Boolean {
         anchored = !anchored
         return anchored
@@ -154,6 +176,7 @@ class OverlayView(context: Context) : View(context) {
         camY += dy
         for (s in shapes) { s.x += dx; s.y += dy }
         for (old in history) for (s in old) { s.x += dx; s.y += dy }
+        for (l in surfaces) { l[0] += dx; l[1] += dy; l[2] += dx; l[3] += dy }
     }
 
     /** Gira a cena ao contrário do celular, para as formas ficarem niveladas. */
@@ -173,6 +196,12 @@ class OverlayView(context: Context) : View(context) {
         shapes.forEach(::turn)
         history.forEach { it.forEach(::turn) }
         startRoll += d
+        for (l in surfaces) for (i in 0..2 step 2) {
+            val x = l[i] - imageW / 2f
+            val y = l[i + 1] - imageH / 2f
+            l[i] = imageW / 2f + x * c - y * n
+            l[i + 1] = imageH / 2f + x * n + y * c
+        }
         invalidate()
     }
 
@@ -183,12 +212,16 @@ class OverlayView(context: Context) : View(context) {
 
     fun save() {
         prefs.edit().putString("cena", shapes.joinToString(";") {
-            "${it.x},${it.y},${it.size},${it.roll - roll},${it.type},${it.color},${it.locked}"
-        }).apply()
+            "${it.x},${it.y},${it.size},${it.roll - roll},${it.type},${it.color},${it.locked},${it.yaw},${it.pitch}"
+        }).putString("linhas", surfaces.joinToString(";") { it.joinToString(",") }).apply()
         invalidate()
     }
 
     private fun load() {
+        prefs.getString("linhas", "")?.split(";")?.forEach { item ->
+            val a = item.split(",")
+            if (a.size == 4) surfaces.add(FloatArray(4) { a[it].toFloat() })
+        }
         val text = prefs.getString("cena", null)
         if (text == null) {
             shapes.add(Shape(imageW / 2f, imageH / 2f))
@@ -196,8 +229,9 @@ class OverlayView(context: Context) : View(context) {
         }
         for (item in text.split(";")) {
             val a = item.split(",")
-            if (a.size == 7) shapes.add(Shape(a[0].toFloat().coerceIn(0f, imageW.toFloat()), a[1].toFloat().coerceIn(0f, imageH.toFloat()), a[2].toFloat(), a[3].toFloat(),
-                a[4].toInt(), a[5].toInt(), a[6].toBoolean()))
+            if (a.size >= 7) shapes.add(Shape(a[0].toFloat().coerceIn(0f, imageW.toFloat()), a[1].toFloat().coerceIn(0f, imageH.toFloat()), a[2].toFloat(), a[3].toFloat(),
+                a[4].toInt(), a[5].toInt(), a[6].toBoolean(),
+                yaw = a.getOrNull(7)?.toFloat() ?: 0.6f, pitch = a.getOrNull(8)?.toFloat() ?: 0.5f))
         }
     }
 
@@ -255,6 +289,24 @@ class OverlayView(context: Context) : View(context) {
         val was = pinched
         pinched = if (was) ratio(p) < 0.55f else ratio(p) < 0.3f
 
+        if (lineMode) {
+            hover = null
+            if (pinched && !was) drawing = floatArrayOf(px, py, px, py)
+            val line = drawing ?: return
+            if (pinched) {
+                line[2] = px
+                line[3] = py
+            } else {
+                drawing = null
+                if (abs(line[2] - line[0]) > 20f) {
+                    if (surfaces.size >= 6) surfaces.removeAt(0)
+                    surfaces.add(line)
+                    save()
+                }
+            }
+            return
+        }
+
         hover = shapes.lastOrNull { !it.locked && hypot(it.x - px, it.y - py) < it.size }
         // toque em forma travada só seleciona, para poder destravar
         if (pinched && !was && hover == null) selected = shapes.lastOrNull { hypot(it.x - px, it.y - py) < it.size }
@@ -270,6 +322,16 @@ class OverlayView(context: Context) : View(context) {
         if (!pinched) release(true)
 
         val s = held ?: return
+        if (rotating) {
+            if (was) {
+                s.yaw += (px - oldX) * 0.04f
+                s.pitch -= (py - oldY) * 0.04f
+                s.roll = startRoll + (angle - startAngle)
+            }
+            s.vx = 0f
+            s.vy = 0f
+            return
+        }
         val other = hands.firstOrNull { it !== main && ratio(it.p) < (if (secondOn) 0.55f else 0.3f) }
         if (other != null) {
             val ox = (other.p[8] + other.p[16]) / 2f
@@ -319,13 +381,14 @@ class OverlayView(context: Context) : View(context) {
         if (!onPurpose) {
             pinched = false
             hover = null
+            drawing = null
             fx.reset(); fy.reset(); fs.reset()
         }
         if (s == null) return
         if (onPurpose && inTrash(s)) {
             shapes.remove(s)
             selected = null
-        } else if (onPurpose) {
+        } else if (onPurpose && !rotating) {
             snap(s)
         }
         feedback(ToneGenerator.TONE_PROP_ACK)
@@ -355,6 +418,7 @@ class OverlayView(context: Context) : View(context) {
     private fun step(dt: Float) {
         for (s in shapes) {
             if (s === held || s.locked) continue
+            val bottom = s.y + s.halfH
             s.vy += 600f * dt
             s.x += s.vx * dt
             s.y += s.vy * dt
@@ -368,6 +432,18 @@ class OverlayView(context: Context) : View(context) {
             for (o in shapes) {
                 if (o !== s && o !== held && o.y > s.y && abs(o.x - s.x) < (o.halfW + s.halfW) * 0.8f)
                     floor = min(floor, o.y - o.halfH - s.halfH)
+            }
+            for (l in surfaces) {
+                val dx = l[2] - l[0]
+                if (abs(dx) < 10f) continue
+                val t = (s.x - l[0]) / dx
+                if (t < 0f || t > 1f) continue
+                val top = l[1] + (l[3] - l[1]) * t
+                if (bottom <= top + 6f && top - s.halfH < floor) {
+                    floor = top - s.halfH
+                    // escorrega em superfície inclinada
+                    if (s.y >= floor) s.vx += ((l[3] - l[1]) / dx) * 300f * dt
+                }
             }
             if (s.y >= floor) {
                 s.y = floor
@@ -394,6 +470,11 @@ class OverlayView(context: Context) : View(context) {
         canvas.drawRect(imageW - 36f, 4f, imageW - 4f, 36f, paint)
         canvas.drawLine(imageW - 28f, 12f, imageW - 12f, 28f, paint)
         canvas.drawLine(imageW - 12f, 12f, imageW - 28f, 28f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 3f
+        paint.color = Color.YELLOW
+        for (l in surfaces) canvas.drawLine(l[0], l[1], l[2], l[3], paint)
+        drawing?.let { canvas.drawLine(it[0], it[1], it[2], it[3], paint) }
         for (s in shapes) {
             if (s.x in 0f..imageW.toFloat() && s.y in 0f..imageH.toFloat()) draw(canvas, s)
             else {
@@ -439,15 +520,19 @@ class OverlayView(context: Context) : View(context) {
                 y = if (i == 4) -h else h
                 z = if (i == 4) 0f else if (i and 2 != 0) h else -h
             }
-            val x1 = x * cos(0.6f) + z * sin(0.6f)
-            val z1 = -x * sin(0.6f) + z * cos(0.6f)
-            val y2 = y * cos(0.5f) - z1 * sin(0.5f)
+            val x1 = x * cos(s.yaw) + z * sin(s.yaw)
+            val z1 = -x * sin(s.yaw) + z * cos(s.yaw)
+            val y2 = y * cos(s.pitch) - z1 * sin(s.pitch)
             v[i][0] = x1 * cos(s.roll) - y2 * sin(s.roll)
             v[i][1] = x1 * sin(s.roll) + y2 * cos(s.roll)
-            v[i][2] = y * sin(0.5f) + z1 * cos(0.5f)
+            v[i][2] = y * sin(s.pitch) + z1 * cos(s.pitch)
         }
         // perspectiva: o lado que aparece muda conforme a posição na tela
-        val focal = imageH * 0.9f
+        // sombra simples embaixo da forma
+        paint.style = Paint.Style.FILL
+        paint.color = 0x55000000
+        canvas.drawOval(s.x - s.halfW, s.y + s.halfH * 1.1f, s.x + s.halfW, s.y + s.halfH * 1.5f, paint)
+        val focal = imageH * 0.65f
         val cx = s.x - imageW / 2f
         val cy = s.y - imageH / 2f
         fun sx(p: FloatArray) = imageW / 2f + (cx + p[0]) * focal / (focal - p[2])

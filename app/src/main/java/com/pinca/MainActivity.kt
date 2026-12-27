@@ -115,6 +115,10 @@ class MainActivity : ComponentActivity() {
         button("Mão 3D") { b -> b.text = if (overlay.toggleHand()) "Mão 3D" else "Esqueleto" }
         button("Fixo") { b -> b.text = if (overlay.toggleAnchor()) "Fixo" else "Solto" }
         button("?") { tutorial() }
+        newRow()
+        button("Girar: não") { b -> b.text = if (overlay.toggleRotate()) "Girar: sim" else "Girar: não" }
+        button("Linha: não") { b -> b.text = if (overlay.toggleLine()) "Linha: sim" else "Linha: não" }
+        button("Apagar linhas") { overlay.clearLines() }
         setContentView(FrameLayout(this).apply {
             addView(preview)
             addView(this@MainActivity.overlay)
