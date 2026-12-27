@@ -10,29 +10,37 @@ import kotlin.math.*
 
 /** Cubos em coordenadas da imagem analisada. */
 class OverlayView(context: Context) : View(context) {
-    private class Cube(var x: Float, var y: Float, var size: Float = 90f, var roll: Float = 0f)
+    private class Cube(var x: Float, var y: Float, var size: Float = 45f, var roll: Float = 0f)
 
     private val cubes = mutableListOf<Cube>()
     private var held: Cube? = null
     private var hover: Cube? = null
     private var hand: FloatArray? = null
-    private var imageW = 480
-    private var imageH = 640
+    private var imageW = 240
+    private var imageH = 320
     private var pinched = false
     private var lost = 0
     private var offX = 0f
     private var offY = 0f
     private var startHand = 1f
-    private var startSize = 90f
+    private var startSize = 45f
     private var startAngle = 0f
     private var startRoll = 0f
     private var px = 0f
     private var py = 0f
-    private val fx = OneEuro()
-    private val fy = OneEuro()
-    private val fs = OneEuro()
+    private val fx = OneEuro(1f, 0.02f)
+    private val fy = OneEuro(1f, 0.02f)
+    private val fs = OneEuro(1f, 0.02f)
     private var frames = 0
     private var fps = 0
+    private var cameraFps = 0
+    private var screenFps = 0
+    private var failure: String? = null
+    private val lines = FloatArray(21 * 4)
+    private val bones = intArrayOf(
+        0, 1, 1, 2, 2, 3, 3, 4, 0, 5, 5, 6, 6, 7, 7, 8, 5, 9, 9, 10, 10, 11,
+        11, 12, 9, 13, 13, 14, 14, 15, 15, 16, 13, 17, 17, 18, 18, 19, 19, 20, 0, 17
+    )
     private var latency = 0L
     private var mark = SystemClock.uptimeMillis()
 
@@ -84,6 +92,19 @@ class OverlayView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun rates(camera: Int, screen: Int) {
+        cameraFps = camera
+        screenFps = screen
+        invalidate()
+    }
+
+    fun fail(message: String) {
+        failure = message
+        hand = null
+        release()
+        invalidate()
+    }
+
     private fun release() {
         held = null
         hover = null
@@ -122,7 +143,7 @@ class OverlayView(context: Context) : View(context) {
         held?.let {
             it.x = (px + offX).coerceIn(0f, imageW.toFloat())
             it.y = (py + offY).coerceIn(0f, imageH.toFloat())
-            it.size = (startSize * scale / startHand).coerceIn(40f, 220f)
+            it.size = (startSize * scale / startHand).coerceIn(20f, 110f)
             it.roll = startRoll + (angle - startAngle)
         }
     }
@@ -133,17 +154,30 @@ class OverlayView(context: Context) : View(context) {
         canvas.translate((width - imageW * s) / 2f, (height - imageH * s) / 2f)
         canvas.scale(s, s)
         for (c in cubes) drawCube(canvas, c)
-        hand?.let {
-            paint.style = Paint.Style.FILL
-            paint.color = if (pinched) Color.GREEN else Color.WHITE
-            canvas.drawCircle(it[8], it[9], 6f, paint)
-            canvas.drawCircle(it[16], it[17], 6f, paint)
-        }
+        hand?.let { drawHand(canvas, it) }
         canvas.restore()
         paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
-        paint.textSize = 40f
-        canvas.drawText("FPS $fps | $latency ms", 30f, 80f, paint)
+        paint.textSize = 34f
+        canvas.drawText("Câmera $cameraFps | Tela $screenFps | Mão $fps FPS | $latency ms", 20f, 80f, paint)
+        failure?.let {
+            paint.color = Color.RED
+            canvas.drawText(it.take(60), 20f, 130f, paint)
+        }
+    }
+
+    private fun drawHand(canvas: Canvas, p: FloatArray) {
+        for (i in bones.indices) {
+            lines[i * 2] = p[bones[i] * 2]
+            lines[i * 2 + 1] = p[bones[i] * 2 + 1]
+        }
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.5f
+        paint.color = if (pinched) Color.GREEN else Color.CYAN
+        canvas.drawLines(lines, 0, bones.size * 2, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        for (i in 0 until 21) canvas.drawCircle(p[i * 2], p[i * 2 + 1], 2f, paint)
     }
 
     private fun drawCube(canvas: Canvas, c: Cube) {
@@ -180,7 +214,7 @@ class OverlayView(context: Context) : View(context) {
                 (Color.green(base) * light).toInt(), (Color.blue(base) * light).toInt())
             canvas.drawPath(path, paint)
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 2f
+            paint.strokeWidth = 1f
             paint.color = Color.WHITE
             canvas.drawPath(path, paint)
         }

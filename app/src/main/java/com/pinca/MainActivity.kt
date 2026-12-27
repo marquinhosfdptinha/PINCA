@@ -4,6 +4,15 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.util.Range
+import android.view.Choreographer
+import androidx.camera.camera2.interop.Camera2Interop
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Size
@@ -28,9 +37,24 @@ class MainActivity : ComponentActivity() {
     private lateinit var overlay: OverlayView
     private val executor = Executors.newSingleThreadExecutor()
     private var landmarker: HandLandmarker? = null // usado só no executor
-    @Volatile private var busy = false
     private var lastTs = 0L
-    private var gpu = false
+    private var cameraFrames = 0 // thread principal
+    private var screenFrames = 0
+    private var mark = 0L
+
+    private val tick = object : Choreographer.FrameCallback {
+        override fun doFrame(nanos: Long) {
+            screenFrames++
+            val now = SystemClock.uptimeMillis()
+            if (now - mark >= 1000) {
+                overlay.rates((cameraFrames * 1000 / (now - mark)).toInt(), (screenFrames * 1000 / (now - mark)).toInt())
+                cameraFrames = 0
+                screenFrames = 0
+                mark = now
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it) startCamera() else Toast.makeText(this, "PINCA precisa da câmera", Toast.LENGTH_LONG).show()
@@ -49,48 +73,58 @@ class MainActivity : ComponentActivity() {
         }
         button("+ Cubo") { overlay.addCube() }
         button("Reset") { overlay.reset() }
-        button("CPU") { b ->
-            gpu = !gpu
-            b.text = if (gpu) "GPU" else "CPU"
-            createLandmarker(gpu)
-        }
         setContentView(FrameLayout(this).apply {
             addView(preview)
             addView(this@MainActivity.overlay)
             addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         })
-        createLandmarker(false)
+        createLandmarker()
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
         else permission.launch(Manifest.permission.CAMERA)
     }
 
-    private fun createLandmarker(useGpu: Boolean) = executor.execute {
-        landmarker?.close()
-        landmarker = null
-        busy = false
+    // só GPU, modo VIDEO: criado e usado na mesma thread
+    private fun createLandmarker() = executor.execute {
         try {
             val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
-                .setDelegate(if (useGpu) Delegate.GPU else Delegate.CPU).build()
+                .setDelegate(Delegate.GPU).build()
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(base)
-                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setRunningMode(RunningMode.VIDEO)
                 .setNumHands(1)
-                .setResultListener { result, image ->
-                    busy = false
-                    val latency = SystemClock.uptimeMillis() - result.timestampMs()
-                    val w = image.width
-                    val h = image.height
-                    val points = result.landmarks().firstOrNull()?.let { list ->
-                        FloatArray(42) { i -> if (i % 2 == 0) list[i / 2].x() * w else list[i / 2].y() * h }
-                    }
-                    runOnUiThread { overlay.update(points, w, h, latency) }
-                }
-                .setErrorListener { busy = false }
                 .build()
             landmarker = HandLandmarker.createFromOptions(this, options)
         } catch (e: Exception) {
-            runOnUiThread { Toast.makeText(this, "Falha no rastreador: ${e.message}", Toast.LENGTH_LONG).show() }
+            fail("GPU falhou: ${e.message}")
         }
+    }
+
+    private fun fail(message: String) = runOnUiThread { overlay.fail(message) }
+
+    override fun onResume() {
+        super.onResume()
+        mark = SystemClock.uptimeMillis()
+        cameraFrames = 0
+        screenFrames = 0
+        Choreographer.getInstance().postFrameCallback(tick)
+    }
+
+    override fun onPause() {
+        Choreographer.getInstance().removeFrameCallback(tick)
+        super.onPause()
+    }
+
+    /** Maior faixa até 60 FPS que a câmera traseira anuncia, com o piso mais alto. */
+    private fun bestRange(): Range<Int>? {
+        val manager = getSystemService(CameraManager::class.java)
+        val id = manager.cameraIdList.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                CameraCharacteristics.LENS_FACING_BACK
+        } ?: return null
+        return manager.getCameraCharacteristics(id)
+            .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.filter { it.upper <= 60 }
+            ?.maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
     }
 
     private fun startCamera() {
@@ -100,10 +134,24 @@ class MainActivity : ComponentActivity() {
                 .setResolutionStrategy(ResolutionStrategy(Size(640, 480),
                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
                 .build()
-            val view = Preview.Builder().setResolutionSelector(selector).build()
+            val small = ResolutionSelector.Builder()
+                .setResolutionStrategy(ResolutionStrategy(Size(320, 240),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                .build()
+            val builder = Preview.Builder().setResolutionSelector(selector)
+            val interop = Camera2Interop.Extender(builder)
+            bestRange()?.let { interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            interop.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
+                ) {
+                    if (result.get(CaptureResult.SENSOR_TIMESTAMP) != null) runOnUiThread { cameraFrames++ }
+                }
+            })
+            val view = builder.build()
             view.setSurfaceProvider(preview.surfaceProvider)
             val analysis = ImageAnalysis.Builder()
-                .setResolutionSelector(selector)
+                .setResolutionSelector(small)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
@@ -117,14 +165,24 @@ class MainActivity : ComponentActivity() {
     private fun analyze(proxy: ImageProxy) {
         proxy.use {
             val tracker = landmarker ?: return
-            val now = SystemClock.uptimeMillis()
-            if (busy && now - lastTs < 500) return
+            val start = SystemClock.uptimeMillis()
             val matrix = Matrix().apply { postRotate(it.imageInfo.rotationDegrees.toFloat()) }
             val raw = it.toBitmap()
-            val bitmap = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
-            busy = true
-            lastTs = maxOf(now, lastTs + 1)
-            tracker.detectAsync(BitmapImageBuilder(bitmap).build(), lastTs)
+            val bitmap = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false)
+            lastTs = maxOf(start, lastTs + 1)
+            try {
+                val result = tracker.detectForVideo(BitmapImageBuilder(bitmap).build(), lastTs)
+                val w = bitmap.width
+                val h = bitmap.height
+                val points = result.landmarks().firstOrNull()?.let { list ->
+                    FloatArray(42) { i -> if (i % 2 == 0) list[i / 2].x() * w else list[i / 2].y() * h }
+                }
+                val ms = SystemClock.uptimeMillis() - start
+                runOnUiThread { overlay.update(points, w, h, ms) }
+            } catch (e: RuntimeException) {
+                landmarker = null
+                fail("GPU falhou: ${e.message}")
+            }
         }
     }
 
