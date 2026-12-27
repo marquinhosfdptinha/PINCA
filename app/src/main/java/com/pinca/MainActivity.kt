@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private var landmarker: HandLandmarker? = null // usado só no executor
     private var lastTs = 0L
+    private var twoHands = false
     private var cameraFrames = 0 // thread principal
     private var screenFrames = 0
     private var mark = 0L
@@ -57,7 +58,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        if (it) startCamera() else Toast.makeText(this, "PINCA precisa da câmera", Toast.LENGTH_LONG).show()
+        if (it) startCamera() else Toast.makeText(this, "pinca precisa da câmera", Toast.LENGTH_LONG).show()
     }
 
     override fun onCreate(state: Bundle?) {
@@ -65,33 +66,71 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         overlay = OverlayView(this)
-        val bar = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var row = LinearLayout(this)
+        fun newRow() { row = LinearLayout(this); bar.addView(row) }
         fun button(label: String, action: (Button) -> Unit) = Button(this).also { b ->
             b.text = label
+            b.isAllCaps = false
+            b.textSize = 12f
             b.setOnClickListener { action(b) }
-            bar.addView(b)
+            row.addView(b, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        button("+ Cubo") { overlay.addCube() }
+        val types = arrayOf("Cubo", "Pirâmide", "Bloco")
+        newRow()
+        button("+ Forma") { overlay.addShape() }
+        button("Cubo") { b ->
+            overlay.nextType = (overlay.nextType + 1) % 3
+            b.text = types[overlay.nextType]
+        }
+        button("Cor") { overlay.nextColor() }
+        button("Travar") { overlay.toggleLock() }
+        button("Desfazer") { overlay.undo() }
+        newRow()
         button("Reset") { overlay.reset() }
+        button("Física: não") { b -> b.text = if (overlay.togglePhysics()) "Física: sim" else "Física: não" }
+        button("1 mão") { b ->
+            twoHands = !twoHands
+            b.text = if (twoHands) "2 mãos" else "1 mão"
+            createLandmarker()
+        }
+        button("Mão 3D") { b -> b.text = if (overlay.toggleHand()) "Mão 3D" else "Esqueleto" }
+        button("?") { tutorial() }
         setContentView(FrameLayout(this).apply {
             addView(preview)
             addView(this@MainActivity.overlay)
             addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         })
         createLandmarker()
+        val prefs = getSharedPreferences("pinca", MODE_PRIVATE)
+        if (!prefs.getBoolean("visto", false)) {
+            tutorial()
+            prefs.edit().putBoolean("visto", true).apply()
+        }
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
         else permission.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun tutorial() {
+        android.app.AlertDialog.Builder(this).setTitle("Como usar")
+            .setMessage("Junte polegar e indicador sobre uma forma para pegar. Abra para soltar.\n\n" +
+                "Aproxime ou afaste a mão para mudar o tamanho. Gire o pulso para girar.\n\n" +
+                "Solte no X para apagar, ou perto de outra forma para encaixar.\n\n" +
+                "Com 2 mãos: pince com a segunda para redimensionar e girar.")
+            .setPositiveButton("OK", null).show()
     }
 
     // só GPU, modo VIDEO: criado e usado na mesma thread
     private fun createLandmarker() = executor.execute {
         try {
+            landmarker?.close()
+            landmarker = null
             val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
                 .setDelegate(Delegate.GPU).build()
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(base)
                 .setRunningMode(RunningMode.VIDEO)
-                .setNumHands(1)
+                .setNumHands(if (twoHands) 2 else 1)
                 .build()
             landmarker = HandLandmarker.createFromOptions(this, options)
         } catch (e: Exception) {
@@ -174,11 +213,14 @@ class MainActivity : ComponentActivity() {
                 val result = tracker.detectForVideo(BitmapImageBuilder(bitmap).build(), lastTs)
                 val w = bitmap.width
                 val h = bitmap.height
-                val points = result.landmarks().firstOrNull()?.let { list ->
-                    FloatArray(42) { i -> if (i % 2 == 0) list[i / 2].x() * w else list[i / 2].y() * h }
+                val found = result.landmarks().map { list ->
+                    Hand(
+                        FloatArray(42) { i -> if (i % 2 == 0) list[i / 2].x() * w else list[i / 2].y() * h },
+                        FloatArray(21) { i -> list[i].z() * w }
+                    )
                 }
                 val ms = SystemClock.uptimeMillis() - start
-                runOnUiThread { overlay.update(points, w, h, ms) }
+                runOnUiThread { overlay.update(found, w, h, ms) }
             } catch (e: RuntimeException) {
                 landmarker = null
                 fail("GPU falhou: ${e.message}")
