@@ -4,6 +4,10 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -40,6 +44,19 @@ class MainActivity : ComponentActivity() {
     private var lastTs = 0L
     private var twoHands = false
     private val motion = Motion()
+    private var gx = 0f
+    private var gy = 9.8f
+
+    // acelerômetro: mede a inclinação lateral pela gravidade
+    private val gravity = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            gx += 0.15f * (e.values[0] - gx)
+            gy += 0.15f * (e.values[1] - gy)
+            // com o celular quase deitado a inclinação não é confiável
+            if (gx * gx + gy * gy > 16f) overlay.tilt(kotlin.math.atan2(gx, gy))
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
     private var cameraFrames = 0 // thread principal
     private var screenFrames = 0
     private var mark = 0L
@@ -148,19 +165,25 @@ class MainActivity : ComponentActivity() {
         cameraFrames = 0
         screenFrames = 0
         Choreographer.getInstance().postFrameCallback(tick)
+        val sensors = getSystemService(SensorManager::class.java)
+        sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+            sensors.registerListener(gravity, it, SensorManager.SENSOR_DELAY_GAME)
+        }
     }
 
     override fun onPause() {
         Choreographer.getInstance().removeFrameCallback(tick)
+        getSystemService(SensorManager::class.java).unregisterListener(gravity)
+        overlay.save()
         super.onPause()
     }
 
-    /** Maior faixa até 60 FPS que a câmera traseira anuncia, com o piso mais alto. */
+    /** Maior faixa até 60 FPS que a câmera frontal anuncia, com o piso mais alto. */
     private fun bestRange(): Range<Int>? {
         val manager = getSystemService(CameraManager::class.java)
         val id = manager.cameraIdList.firstOrNull {
             manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_BACK
+                CameraCharacteristics.LENS_FACING_FRONT
         } ?: return null
         return manager.getCameraCharacteristics(id)
             .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
@@ -199,7 +222,7 @@ class MainActivity : ComponentActivity() {
             analysis.setAnalyzer(executor, ::analyze)
             val provider = future.get()
             provider.unbindAll()
-            provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, view, analysis)
+            provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, view, analysis)
         }, mainExecutor)
     }
 
@@ -207,7 +230,9 @@ class MainActivity : ComponentActivity() {
         proxy.use {
             val tracker = landmarker ?: return
             val start = SystemClock.uptimeMillis()
-            val matrix = Matrix().apply { postRotate(it.imageInfo.rotationDegrees.toFloat()) }
+            val matrix = Matrix().apply { postRotate(it.imageInfo.rotationDegrees.toFloat())
+                postScale(-1f, 1f) // espelhado, igual à prévia da câmera frontal
+            }
             val raw = it.toBitmap()
             val bitmap = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false)
             lastTs = maxOf(start, lastTs + 1)

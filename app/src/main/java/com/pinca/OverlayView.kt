@@ -38,6 +38,7 @@ class OverlayView(context: Context) : View(context) {
     private var seen = false
     private var camX = 0f
     private var camY = 0f
+    private var roll = 0f
     var nextType = 0
     private var imageW = 240
     private var imageH = 320
@@ -155,6 +156,26 @@ class OverlayView(context: Context) : View(context) {
         for (old in history) for (s in old) { s.x += dx; s.y += dy }
     }
 
+    /** Gira a cena ao contrário do celular, para as formas ficarem niveladas. */
+    fun tilt(angle: Float) {
+        val d = atan2(sin(angle - roll), cos(angle - roll))
+        if (!anchored || abs(d) < 0.01f) return
+        roll = angle
+        val c = cos(d)
+        val n = sin(d)
+        fun turn(s: Shape) {
+            val x = s.x - imageW / 2f
+            val y = s.y - imageH / 2f
+            s.x = imageW / 2f + x * c - y * n
+            s.y = imageH / 2f + x * n + y * c
+            s.roll += d
+        }
+        shapes.forEach(::turn)
+        history.forEach { it.forEach(::turn) }
+        startRoll += d
+        invalidate()
+    }
+
     private fun remember() {
         history.addLast(shapes.map { it.copy() })
         if (history.size > 20) history.removeFirst()
@@ -162,7 +183,7 @@ class OverlayView(context: Context) : View(context) {
 
     fun save() {
         prefs.edit().putString("cena", shapes.joinToString(";") {
-            "${it.x},${it.y},${it.size},${it.roll},${it.type},${it.color},${it.locked}"
+            "${it.x},${it.y},${it.size},${it.roll - roll},${it.type},${it.color},${it.locked}"
         }).apply()
         invalidate()
     }
@@ -175,7 +196,7 @@ class OverlayView(context: Context) : View(context) {
         }
         for (item in text.split(";")) {
             val a = item.split(",")
-            if (a.size == 7) shapes.add(Shape(a[0].toFloat(), a[1].toFloat(), a[2].toFloat(), a[3].toFloat(),
+            if (a.size == 7) shapes.add(Shape(a[0].toFloat().coerceIn(0f, imageW.toFloat()), a[1].toFloat().coerceIn(0f, imageH.toFloat()), a[2].toFloat(), a[3].toFloat(),
                 a[4].toInt(), a[5].toInt(), a[6].toBoolean()))
         }
     }
@@ -373,7 +394,15 @@ class OverlayView(context: Context) : View(context) {
         canvas.drawRect(imageW - 36f, 4f, imageW - 4f, 36f, paint)
         canvas.drawLine(imageW - 28f, 12f, imageW - 12f, 28f, paint)
         canvas.drawLine(imageW - 12f, 12f, imageW - 28f, 28f, paint)
-        for (s in shapes) draw(canvas, s)
+        for (s in shapes) {
+            if (s.x in 0f..imageW.toFloat() && s.y in 0f..imageH.toFloat()) draw(canvas, s)
+            else {
+                // forma fora da tela: ponto na borda indica para onde virar
+                paint.style = Paint.Style.FILL
+                paint.color = palette[s.color % palette.size]
+                canvas.drawCircle(s.x.coerceIn(8f, imageW - 8f), s.y.coerceIn(8f, imageH - 8f), 6f, paint)
+            }
+        }
         for (hand in hands) if (use3d) mesh.draw(canvas, hand.p, hand.z, pinched) else skeleton(canvas, hand.p)
         canvas.restore()
         paint.style = Paint.Style.FILL
