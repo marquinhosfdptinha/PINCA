@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
     private var landmarker: HandLandmarker? = null // usado só no executor
     private var lastTs = 0L
     private var twoHands = false
+    private val motion = Motion()
     private var cameraFrames = 0 // thread principal
     private var screenFrames = 0
     private var mark = 0L
@@ -95,6 +96,7 @@ class MainActivity : ComponentActivity() {
             createLandmarker()
         }
         button("Mão 3D") { b -> b.text = if (overlay.toggleHand()) "Mão 3D" else "Esqueleto" }
+        button("Fixo") { b -> b.text = if (overlay.toggleAnchor()) "Fixo" else "Solto" }
         button("?") { tutorial() }
         setContentView(FrameLayout(this).apply {
             addView(preview)
@@ -219,8 +221,15 @@ class MainActivity : ComponentActivity() {
                         FloatArray(21) { i -> list[i].z() * w }
                     )
                 }
+                motion.update(bitmap, found.map { it.p })
+                val mx = motion.dx
+                val my = motion.dy
+                val seen = motion.found
                 val ms = SystemClock.uptimeMillis() - start
-                runOnUiThread { overlay.update(found, w, h, ms) }
+                runOnUiThread {
+                    overlay.move(mx, my, seen)
+                    overlay.update(found, w, h, ms)
+                }
             } catch (e: RuntimeException) {
                 landmarker = null
                 fail("GPU falhou: ${e.message}")

@@ -34,6 +34,10 @@ class OverlayView(context: Context) : View(context) {
     private val mesh = HandMesh()
     private var use3d = true
     private var physics = false
+    private var anchored = true
+    private var seen = false
+    private var camX = 0f
+    private var camY = 0f
     var nextType = 0
     private var imageW = 240
     private var imageH = 320
@@ -134,6 +138,21 @@ class OverlayView(context: Context) : View(context) {
         use3d = !use3d
         invalidate()
         return use3d
+    }
+
+    fun toggleAnchor(): Boolean {
+        anchored = !anchored
+        return anchored
+    }
+
+    /** O fundo andou (dx, dy): as formas andam junto e ficam no lugar. */
+    fun move(dx: Float, dy: Float, found: Boolean) {
+        seen = found
+        if (!anchored) return
+        camX += dx
+        camY += dy
+        for (s in shapes) { s.x += dx; s.y += dy }
+        for (old in history) for (s in old) { s.x += dx; s.y += dy }
     }
 
     private fun remember() {
@@ -318,11 +337,13 @@ class OverlayView(context: Context) : View(context) {
             s.vy += 600f * dt
             s.x += s.vx * dt
             s.y += s.vy * dt
-            if (s.x < s.halfW || s.x > imageW - s.halfW) {
-                s.x = s.x.coerceIn(s.halfW, max(s.halfW, imageW - s.halfW))
+            val left = camX + s.halfW
+            val right = max(left, camX + imageW - s.halfW)
+            if (s.x < left || s.x > right) {
+                s.x = s.x.coerceIn(left, right)
                 s.vx *= -0.5f
             }
-            var floor = imageH - s.halfH
+            var floor = camY + imageH - s.halfH
             for (o in shapes) {
                 if (o !== s && o !== held && o.y > s.y && abs(o.x - s.x) < (o.halfW + s.halfW) * 0.8f)
                     floor = min(floor, o.y - o.halfH - s.halfH)
@@ -359,6 +380,7 @@ class OverlayView(context: Context) : View(context) {
         paint.color = Color.WHITE
         paint.textSize = 34f
         canvas.drawText("Câmera $cameraFps | Tela $screenFps | Mão $fps FPS | $latency ms", 20f, 80f, paint)
+        if (anchored && !seen) canvas.drawText("Sem referência: aponte para um fundo com detalhes", 20f, 180f, paint)
         failure?.let {
             paint.color = Color.RED
             canvas.drawText(it.take(60), 20f, 130f, paint)
@@ -395,6 +417,12 @@ class OverlayView(context: Context) : View(context) {
             v[i][1] = x1 * sin(s.roll) + y2 * cos(s.roll)
             v[i][2] = y * sin(0.5f) + z1 * cos(0.5f)
         }
+        // perspectiva: o lado que aparece muda conforme a posição na tela
+        val focal = imageH * 0.9f
+        val cx = s.x - imageW / 2f
+        val cy = s.y - imageH / 2f
+        fun sx(p: FloatArray) = imageW / 2f + (cx + p[0]) * focal / (focal - p[2])
+        fun sy(p: FloatArray) = imageH / 2f + (cy + p[1]) * focal / (focal - p[2])
         val base = when {
             s === held -> Color.rgb(40, 220, 90)
             s === hover -> Color.rgb(255, 210, 40)
@@ -413,11 +441,15 @@ class OverlayView(context: Context) : View(context) {
             var out = 0f
             for (i in f) out += nx * v[i][0] + ny * v[i][1] + nz * v[i][2]
             if (out < 0f) { nx = -nx; ny = -ny; nz = -nz }
-            if (nz <= 0f) continue
-            val light = 0.45f + 0.55f * nz / sqrt(nx * nx + ny * ny + nz * nz)
+            var mx = 0f
+            var my = 0f
+            var mz = 0f
+            for (i in f) { mx += v[i][0]; my += v[i][1]; mz += v[i][2] }
+            if (-nx * (cx + mx / f.size) - ny * (cy + my / f.size) + nz * (focal - mz / f.size) <= 0f) continue
+            val light = 0.45f + 0.55f * abs(nz) / sqrt(nx * nx + ny * ny + nz * nz)
             path.rewind()
-            path.moveTo(s.x + a[0], s.y + a[1])
-            for (i in 1 until f.size) path.lineTo(s.x + v[f[i]][0], s.y + v[f[i]][1])
+            path.moveTo(sx(a), sy(a))
+            for (i in 1 until f.size) path.lineTo(sx(v[f[i]]), sy(v[f[i]]))
             path.close()
             paint.style = Paint.Style.FILL
             paint.color = Color.rgb((Color.red(base) * light).toInt(),
