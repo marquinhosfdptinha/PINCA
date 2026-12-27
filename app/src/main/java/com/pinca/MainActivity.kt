@@ -56,7 +56,7 @@ class MainActivity : ComponentActivity() {
         }
         setContentView(FrameLayout(this).apply {
             addView(preview)
-            addView(overlay)
+            addView(this@MainActivity.overlay)
             addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         })
         createLandmarker(false)
